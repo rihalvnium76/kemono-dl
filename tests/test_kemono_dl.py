@@ -1,9 +1,9 @@
 import json
 from http.cookiejar import LoadError
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
-from requests import HTTPError
+from requests import HTTPError, Response
 
 from kemono_dl import KemonoDL
 from kemono_dl.models import Creator, FavoriteCreator, Post
@@ -250,6 +250,140 @@ def test_load_cookies_exception(mock_cookiejar_cls, kemono_dl: KemonoDL, capsys)
     mock_jar.load.assert_called_once_with("cookies.txt")
     captured = capsys.readouterr().out
     assert "[Error] Failed to load cookies from cookies.txt" in captured
+
+
+def _make_creator() -> Creator:
+    return Creator(
+        id="USER_123",
+        name="Creator",
+        service="patreon",
+        indexed=0,
+        updated=0,
+        public_id="",
+        relation_id=None,
+    )
+
+
+def _make_post(filename: str = "image.png", path: str = "/ab/cd/hash.png") -> Post:
+    attachment = {"name": filename, "path": path, "server": "https://n1.pawchive.pw"}
+    return Post(
+        {
+            "post": {
+                "id": "POST_123",
+                "user": "USER_123",
+                "service": "patreon",
+                "title": "Test Post",
+                "content": "",
+                "shared_file": False,
+                "added": "2025-01-01T00:00:00",
+                "published": "2025-01-01T00:00:00",
+                "edited": "2025-01-01T00:00:00",
+                "poll": None,
+                "embed": {},
+                "file": None,
+                "attachments": [attachment],
+                "captions": None,
+                "tags": None,
+            },
+            "attachments": [attachment],
+            "previews": [],
+        }
+    )
+
+
+@patch("kemono_dl.kemono_dl.download_file")
+def test_thumbnail_fallback_downloads_thumbnail_after_image_failure(mock_download, tmp_path, capsys) -> None:
+    calls = []
+
+    def fake_download(session, url, filepath, temp_file=True, log_prefix=""):
+        calls.append((url, filepath, log_prefix))
+        if "img.pawchive.pw" in url:
+            with open(filepath, "wb") as f:
+                f.write(b"thumbnail")
+        else:
+            raise HTTPError("404 Client Error")
+
+    mock_download.side_effect = fake_download
+    dl = KemonoDL(
+        path=str(tmp_path),
+        output_templates={"attachments": "{is_thumbnail}/{filename}"},
+        max_retries=1,
+        thumbnail_fallback=True,
+    )
+    errors = dl.download_post_attachments(KemonoDL.PAWCHIVE_DOMAIN, _make_creator(), _make_post(), (2, 5))
+
+    assert errors == 0
+    assert [call[0] for call in calls] == [
+        "https://file.pawchive.pw/data/ab/cd/hash.png?f=image.png",
+        "https://img.pawchive.pw/thumbnail/data/ab/cd/hash.png",
+    ]
+    assert calls[1][2] == "[Post 2/5 | Content 1/1] "
+    assert (tmp_path / "True" / "image.png").read_bytes() == b"thumbnail"
+    assert not (tmp_path / "False" / "image.png").exists()
+    output = capsys.readouterr().out
+    assert "[Post 2/5 | Content 1/1] [warning] Falling back to thumbnail:" in output
+
+
+@patch("kemono_dl.kemono_dl.download_file")
+def test_thumbnail_fallback_disabled_by_default(mock_download, tmp_path, capsys) -> None:
+    mock_download.side_effect = HTTPError("404 Client Error")
+    dl = KemonoDL(path=str(tmp_path), max_retries=1)
+    errors = dl.download_post_attachments(KemonoDL.PAWCHIVE_DOMAIN, _make_creator(), _make_post())
+
+    assert errors == 1
+    assert mock_download.call_count == 1
+    assert not mock_download.call_args.args[1].startswith("https://img.")
+    assert "Falling back to thumbnail" not in capsys.readouterr().out
+
+
+@patch("kemono_dl.kemono_dl.download_file")
+def test_thumbnail_fallback_attempts_non_image_without_retrying_not_found(mock_download, tmp_path) -> None:
+    response = Response()
+    response.status_code = 404
+    mock_download.side_effect = HTTPError("404 Client Error", response=response)
+    dl = KemonoDL(path=str(tmp_path), max_retries=3, thumbnail_fallback=True)
+    errors = dl.download_post_attachments(
+        KemonoDL.PAWCHIVE_DOMAIN,
+        _make_creator(),
+        _make_post(filename="file.psd", path="/ab/cd/hash.psd"),
+    )
+
+    assert errors == 1
+    assert [call.args[1] for call in mock_download.call_args_list] == [
+        "https://file.pawchive.pw/data/ab/cd/hash.psd?f=file.psd",
+        "https://img.pawchive.pw/thumbnail/data/ab/cd/hash.psd",
+    ]
+
+
+@patch("kemono_dl.kemono_dl.download_file")
+def test_transient_download_error_retries(mock_download, tmp_path) -> None:
+    mock_download.side_effect = [ConnectionError("connection dropped"), None]
+    dl = KemonoDL(path=str(tmp_path), max_retries=3)
+
+    assert dl._download_attachment_file("https://example.com/file", str(tmp_path / "file"), "") is True
+    assert mock_download.call_count == 2
+
+
+@patch("kemono_dl.kemono_dl.time.sleep")
+def test_download_url_reports_post_progress(mock_sleep, kemono_dl: KemonoDL) -> None:
+    kemono_dl.get_all_creator_post_ids = Mock(return_value=["POST_1", "POST_2"])
+    kemono_dl.download_post = Mock()
+
+    kemono_dl.download_url("https://pawchive.pw/patreon/user/USER_123")
+
+    assert kemono_dl.download_post.call_args_list == [
+        call(KemonoDL.PAWCHIVE_DOMAIN, "patreon", "USER_123", "POST_1", (1, 2)),
+        call(KemonoDL.PAWCHIVE_DOMAIN, "patreon", "USER_123", "POST_2", (2, 2)),
+    ]
+
+
+def test_download_post_log_starts_with_progress(kemono_dl: KemonoDL, capsys) -> None:
+    kemono_dl.get_post = Mock(return_value=None)
+
+    kemono_dl.download_post(KemonoDL.PAWCHIVE_DOMAIN, "patreon", "USER_123", "POST_1", (3, 10))
+
+    first_line = capsys.readouterr().out.splitlines()[0]
+    assert first_line.startswith("[Post 3/10] [downloading] Post URL:")
 
 
 def test_post_deduplicates_attachments_by_path() -> None:

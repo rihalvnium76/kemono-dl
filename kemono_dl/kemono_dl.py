@@ -8,7 +8,7 @@ import time
 from http.cookiejar import LoadError
 from typing import List, Literal
 
-from requests.exceptions import RequestException
+from requests.exceptions import HTTPError, RequestException
 
 from .downloader import download_file
 from .models import Attachment, Creator, FavoriteCreator, FileTemplateVaribales, Post
@@ -20,10 +20,34 @@ OverwriteMode = Literal[False, "soft", True]
 # NOTE: if two attachments have the same name (and in the same directory) but different sha256 hashes it will overwirte the first file with the second
 
 
+def _is_permanent_http_error(error: Exception) -> bool:
+    if not isinstance(error, HTTPError) or error.response is None:
+        return False
+    status_code = error.response.status_code
+    return 400 <= status_code < 500 and status_code not in (408, 429)
+
+
+def _progress_prefix(
+    post_progress: tuple[int, int] | None = None,
+    content_progress: tuple[int, int] | None = None,
+) -> str:
+    parts = []
+    if post_progress is not None:
+        parts.append(f"Post {post_progress[0]}/{post_progress[1]}")
+    if content_progress is not None:
+        parts.append(f"Content {content_progress[0]}/{content_progress[1]}")
+    return f"[{' | '.join(parts)}] " if parts else ""
+
+
 class KemonoDL:
     COOMER_DOMAIN = "https://coomer.st"
     KEMONO_DOMAIN = "https://kemono.cr"
     PAWCHIVE_DOMAIN = "https://pawchive.pw"
+    THUMBNAIL_SERVERS = {
+        COOMER_DOMAIN: "https://img.coomer.st",
+        KEMONO_DOMAIN: "https://img.kemono.cr",
+        PAWCHIVE_DOMAIN: "https://img.pawchive.pw",
+    }
     POST_STEP_SIZE = 50
     URL_PARSE_PATTERN = r"^https://(kemono|coomer|pawchive)\.\w+/([^/]+)/user/([^/]+)(?:/post/([^/]+))?$"
     DEFAULT_OUTPUT_TEMPLATE = "{service}/{creator_id}/{post_id}/{filename}"
@@ -49,6 +73,7 @@ class KemonoDL:
         write_content: bool = False,
         write_json: bool = False,
         no_tmp: bool = False,
+        thumbnail_fallback: bool = False,
     ) -> None:
         self.domain = KemonoDL.COOMER_DOMAIN
         self.session = CustomSession()
@@ -65,6 +90,7 @@ class KemonoDL:
         self.write_content = write_content
         self.write_json = write_json
         self.no_tmp = no_tmp
+        self.thumbnail_fallback = thumbnail_fallback
 
         self.archive_file = archive_file
         self.archived_posts = []
@@ -211,9 +237,10 @@ class KemonoDL:
 
         for creator in creators:
             post_ids = self.get_all_creator_post_ids(domain, creator.service, creator.id)
-            for post_id in post_ids:
+            post_total = len(post_ids)
+            for post_index, post_id in enumerate(post_ids, 1):
                 time.sleep(0.5)
-                self.download_post(domain, creator.service, creator.id, post_id)
+                self.download_post(domain, creator.service, creator.id, post_id, (post_index, post_total))
 
     def download_favorite_posts(self, domain: str):
         pass
@@ -233,12 +260,13 @@ class KemonoDL:
             domain = KemonoDL.PAWCHIVE_DOMAIN
 
         if parsed_url["post_id"]:
-            self.download_post(domain, parsed_url["service"], parsed_url["creator_id"], parsed_url["post_id"])
+            self.download_post(domain, parsed_url["service"], parsed_url["creator_id"], parsed_url["post_id"], (1, 1))
         else:
             post_ids = self.get_all_creator_post_ids(domain, parsed_url["service"], parsed_url["creator_id"])
-            for post_id in post_ids:
+            post_total = len(post_ids)
+            for post_index, post_id in enumerate(post_ids, 1):
                 time.sleep(0.5)
-                self.download_post(domain, parsed_url["service"], parsed_url["creator_id"], post_id)
+                self.download_post(domain, parsed_url["service"], parsed_url["creator_id"], post_id, (post_index, post_total))
 
     def download_creator_banner(self, domain: str, service: str, creator_id: str) -> None:
         self._download_special(domain, service, creator_id, "banner")
@@ -279,11 +307,20 @@ class KemonoDL:
         #     filepath=file_path,
         # )
 
-    def download_post(self, domain: str, service: str, creator_id: str, post_id: str) -> None:
-        print(f"[downloading] Post URL: {domain}/{service}/user/{creator_id}/post/{post_id}")
+    def download_post(
+        self,
+        domain: str,
+        service: str,
+        creator_id: str,
+        post_id: str,
+        post_progress: tuple[int, int] | None = None,
+    ) -> None:
+        post_progress = post_progress or (1, 1)
+        prefix = _progress_prefix(post_progress)
+        print(f"{prefix}[downloading] Post URL: {domain}/{service}/user/{creator_id}/post/{post_id}")
 
         if f"{service}/user/{creator_id}/post/{post_id}" in self.archived_posts:
-            print(f"[info] Post {post_id!r} already archived. Skipping.")
+            print(f"{prefix}[info] Post {post_id!r} already archived. Skipping.")
             return
 
         post = self.get_post(domain, service, creator_id, post_id)
@@ -292,11 +329,11 @@ class KemonoDL:
             return
 
         if self.post_matches_filters(post):
-            print(f"[info] Post {post.id!r} matched 1 or more post filters. Skipping.")
+            print(f"{prefix}[info] Post {post.id!r} matched 1 or more post filters. Skipping.")
             return
 
         printable_title = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", post.title)[:50]
-        print(f"[downloading] Post: {printable_title}")
+        print(f"{prefix}[downloading] Post: {printable_title}")
 
         creator = self.get_creator_profile(domain, post.service, post.user)
         if creator is None:
@@ -306,44 +343,69 @@ class KemonoDL:
 
         if self.write_json:
             try:
-                self.write_post_json(creator, post)
+                self.write_post_json(creator, post, post_progress)
             except Exception as e:
-                print(f"[Error] Failed to write post json: {e}")
+                print(f"{prefix}[Error] Failed to write post json: {e}")
                 post_errors += 1
 
         if self.write_content:
             try:
-                self.write_post_content(creator, post)
+                self.write_post_content(creator, post, post_progress)
             except Exception as e:
-                print(f"[Error] Failed to write post content: {e}")
+                print(f"{prefix}[Error] Failed to write post content: {e}")
                 post_errors += 1
 
         if self.skip_attachments:
-            print("[info] Skipping Post attachments.")
+            print(f"{prefix}[info] Skipping Post attachments.")
         else:
-            post_errors += self.download_post_attachments(domain, creator, post)
+            post_errors += self.download_post_attachments(domain, creator, post, post_progress)
 
         if post_errors == 0:
             self.write_archive_file(domain, post.service, post.user, post.id)
 
-    def download_post_attachments(self, domain: str, creator: Creator, post: Post):
+    def _thumbnail_url(self, domain: str, attachment: Attachment) -> str:
+        return f"{self.THUMBNAIL_SERVERS[domain]}/thumbnail/data{attachment.path}"
+
+    def _download_attachment_file(self, url: str, file_path: str, prefix: str) -> bool:
+        for _ in range(self.max_retries):
+            try:
+                download_file(self.session, url, file_path, temp_file=not self.no_tmp, log_prefix=prefix)
+                return True
+            except Exception as e:
+                print(f"{prefix}[Error] Failed to download attachment from {url!r}: {e}")
+                if _is_permanent_http_error(e):
+                    return False
+        print(f"{prefix}[Error] All {self.max_retries} download retries failed")
+        return False
+
+    def download_post_attachments(
+        self,
+        domain: str,
+        creator: Creator,
+        post: Post,
+        post_progress: tuple[int, int] | None = None,
+    ):
+        post_progress = post_progress or (1, 1)
         if not post.attachments:
             return 0
 
-        print(f"[downloading] Attachments: {len(post.attachments)}")
+        print(f"{_progress_prefix(post_progress)}[downloading] Attachments: {len(post.attachments)}")
 
         attachment_errors = 0
+        attachments_total = len(post.attachments)
 
-        for attachment in post.attachments:
+        for attachment_position, attachment in enumerate(post.attachments, 1):
+            prefix = _progress_prefix(post_progress, (attachment_position, attachments_total))
             if self.attachment_matches_filters(attachment):
-                print("[info] Attachment matched 1 or more attachment filters. Skipping.")
+                print(f"{prefix}[info] Attachment matched 1 or more attachment filters. Skipping.")
                 continue
 
             template_variables = FileTemplateVaribales(creator, post, attachment)
+            output_template = self.output_templates.get("attachments", self.DEFAULT_OUTPUT_TEMPLATE)
 
             file_path = generate_file_path(
                 self.path,
-                self.output_templates.get("attachments", self.DEFAULT_OUTPUT_TEMPLATE),
+                output_template,
                 template_variables.toDict(self.custom_template_variables),
                 self.restrict_names,
             )
@@ -353,13 +415,13 @@ class KemonoDL:
                 actual_sha256 = get_sha256_hash(file_path)
 
                 if self.force_overwrite is False:
-                    print(f"[info] File already exists at {file_path}")
+                    print(f"{prefix}[info] File already exists at {file_path}")
                     if expected_sha256 != actual_sha256:
-                        print(f'[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
+                        print(f'{prefix}[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
                     continue
 
                 elif self.force_overwrite == "soft" and expected_sha256 == actual_sha256:
-                    print(f"[info] File already exists with matching sha256 at {file_path}")
+                    print(f"{prefix}[info] File already exists with matching sha256 at {file_path}")
                     continue
 
             os.makedirs(os.path.dirname(file_path), exist_ok=True)
@@ -369,27 +431,52 @@ class KemonoDL:
             else:
                 url = f"{attachment.server}/data{attachment.path}"
 
-            for _ in range(self.max_retries):
-                try:
-                    download_file(self.session, url, file_path, temp_file=not self.no_tmp)
-                    break
-                except Exception as e:
-                    print(f"[Error] Failed to download attachment from {url!r}: {e}")
+            download_succeeded = self._download_attachment_file(url, file_path, prefix)
+            if download_succeeded:
+                actual_sha256 = get_sha256_hash(file_path)
+                if expected_sha256 == actual_sha256:
+                    continue
+                if not self.thumbnail_fallback:
+                    print(f"{prefix}[Error] File downloaded with incorrect SHA-256. Expected: {expected_sha256} Actual: {actual_sha256}")
                     attachment_errors += 1
-            else:
-                print(f"[Error] All {self.max_retries} download reties failed")
+                    continue
+                print(f"{prefix}[warning] File downloaded with incorrect SHA-256. Expected: {expected_sha256} Actual: {actual_sha256}")
+            elif not self.thumbnail_fallback:
                 attachment_errors += 1
                 continue
 
-            actual_sha256 = get_sha256_hash(file_path)
-            if expected_sha256 != actual_sha256:
-                print(f"[Error] File downloaded with incorrect SHA-256. Expected: {expected_sha256} Actual: {actual_sha256}")
+            thumbnail_url = self._thumbnail_url(domain, attachment)
+            thumbnail_variables = FileTemplateVaribales(creator, post, attachment, is_thumbnail=True)
+            thumbnail_path = generate_file_path(
+                self.path,
+                output_template,
+                thumbnail_variables.toDict(self.custom_template_variables),
+                self.restrict_names,
+            )
+
+            if thumbnail_path != file_path and os.path.exists(thumbnail_path) and self.force_overwrite is False:
+                print(f"{prefix}[info] Thumbnail already exists at {thumbnail_path}")
+                if download_succeeded:
+                    os.remove(file_path)
+                continue
+
+            if os.path.exists(file_path + ".tmp"):
+                os.remove(file_path + ".tmp")
+            if thumbnail_path != file_path and download_succeeded:
+                os.remove(file_path)
+            os.makedirs(os.path.dirname(thumbnail_path), exist_ok=True)
+
+            print(f"{prefix}[warning] Falling back to thumbnail: {thumbnail_url!r}")
+            if not self._download_attachment_file(thumbnail_url, thumbnail_path, prefix):
                 attachment_errors += 1
+                continue
+            print(f"{prefix}[info] Downloaded thumbnail to {thumbnail_path!r}")
 
         return attachment_errors
 
-    def write_post_json(self, creator: Creator, post: Post) -> None:
-        print("[writing] Post Json")
+    def write_post_json(self, creator: Creator, post: Post, post_progress: tuple[int, int] | None = None) -> None:
+        prefix = _progress_prefix(post_progress or (1, 1))
+        print(f"{prefix}[writing] Post Json")
 
         sha256 = compute_sha256(json.dumps(post.json))
         attachment = Attachment(name=f"{post.id}.json", path=f"{sha256}.json")
@@ -406,24 +493,25 @@ class KemonoDL:
             actual_sha256 = get_sha256_hash(file_path)
 
             if self.force_overwrite is False:
-                print(f"[info] File already exists at {file_path}")
+                print(f"{prefix}[info] File already exists at {file_path}")
                 if expected_sha256 != actual_sha256:
-                    print(f'[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
+                    print(f'{prefix}[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
                 return
 
             elif self.force_overwrite == "soft" and expected_sha256 == actual_sha256:
-                print(f"[info] File already exists with matching sha256 at {file_path}")
+                print(f"{prefix}[info] File already exists with matching sha256 at {file_path}")
                 return
 
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
-        print(f"[writing] Destination: {file_path!r}")
+        print(f"{prefix}[writing] Destination: {file_path!r}")
 
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(post.json, f, indent=4)
 
-    def write_post_content(self, creator: Creator, post: Post) -> None:
-        print("[writing] Post Content")
+    def write_post_content(self, creator: Creator, post: Post, post_progress: tuple[int, int] | None = None) -> None:
+        prefix = _progress_prefix(post_progress or (1, 1))
+        print(f"{prefix}[writing] Post Content")
 
         sha256 = compute_sha256(post.content)
         attachment = Attachment(name="content.html", path=f"{sha256}.html")
@@ -440,18 +528,18 @@ class KemonoDL:
             actual_sha256 = get_sha256_hash(file_path)
 
             if self.force_overwrite is False:
-                print(f"[info] File already exists at {file_path}")
+                print(f"{prefix}[info] File already exists at {file_path}")
                 if expected_sha256 != actual_sha256:
-                    print(f'[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
+                    print(f'{prefix}[warning] File sha256 mismatch. Expected "{expected_sha256}" recieved"{actual_sha256}"')
                 return
 
             elif self.force_overwrite == "soft" and expected_sha256 == actual_sha256:
-                print(f"[info] File already exists with matching sha256 at {file_path}")
+                print(f"{prefix}[info] File already exists with matching sha256 at {file_path}")
                 return
 
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
-        print(f"[writing] Destination: {file_path!r}")
+        print(f"{prefix}[writing] Destination: {file_path!r}")
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(post.content)
